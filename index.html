@@ -130,6 +130,8 @@
   .hidden { display: none !important; }
   .back { background: transparent; color: var(--ink); border: 0; width: 44px; height: 44px; }
   footer.note { margin-top: 20px; font-size: 11px; color: var(--faint); line-height: 1.45; }
+  .warn { background: #fff6e8; color: #7a4b00; border-radius: 8px; padding: 10px 12px; font-size: 13px; margin: 8px 0 0; }
+  .credit { color: #0b6b32; }
   .pie-wrap { display: flex; gap: 16px; align-items: center; margin: 12px 0 6px; flex-wrap: wrap; }
   .pie-wrap svg { flex: 0 0 140px; }
   .leg { display: grid; grid-template-columns: 12px 1fr auto auto; gap: 8px; align-items: center; font-size: 13px; margin: 4px 0; }
@@ -201,7 +203,7 @@
       </div>
     </div>
     <div>
-      <button class="icon-btn hidden" id="printBtn" onclick="window.print()" aria-label="Print" title="Print">
+      <button class="icon-btn hidden" id="printBtn" onclick="printEstimate()" aria-label="Print" title="Print">
         <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9V3h8v6M6 17H4a2 2 0 0 1-2-2v-4h16v4a2 2 0 0 1-2 2h-2M6 13h8v8H6z"/></svg>
       </button>
     </div>
@@ -345,6 +347,90 @@ function daysOwned(closeDate){
   const yearDays = (d.getFullYear() % 4 === 0 && (d.getFullYear() % 100 !== 0 || d.getFullYear() % 400 === 0)) ? 366 : 365;
   return { day: Math.min(yearDays, Math.max(1, day)), yearDays };
 }
+function taxProration(annualTax, closeDate){
+  const own = daysOwned(closeDate);
+  const tax = Math.round(num(annualTax) * own.day / own.yearDays * 100) / 100;
+  return { tax, days: own.day, yearDays: own.yearDays };
+}
+function prepaidInterestDays(closeDate){
+  const d = closeDate ? new Date(closeDate + "T00:00:00") : new Date();
+  if(isNaN(d.getTime())) return 15;
+  const dim = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  return Math.max(1, dim - d.getDate() + 1);
+}
+function vaFundingPct(downPct, vaUse){
+  if(vaUse === "exempt") return 0;
+  if(downPct >= 10) return 1.25;
+  if(downPct >= 5) return 1.5;
+  return vaUse === "subsequent" ? 3.3 : 2.15;
+}
+function monthlyPmi(d, type, loan, cash){
+  if(cash || type === "va") return 0;
+  if(type === "fha") return num(d.pmi) ? num(d.pmi) : Math.round(loan * 0.0055 / 12);
+  return num(d.pmi);
+}
+function concessionLimitPct(type, downPct){
+  if(type === "cash") return null;
+  if(type === "fha" || type === "sdhda") return 6;
+  if(type === "va") return 4;
+  if(downPct < 10) return 3;
+  if(downPct <= 25) return 6;
+  return 9;
+}
+function concessionWarnings(d, s){
+  const credit = num(s.sellerCredit);
+  if(!credit) return [];
+  const warns = [];
+  if(credit > s.costs + 0.009){
+    warns.push(`Seller concessions (${money(credit)}) exceed buyer closing costs and prepaids (${money(s.costs)}). Excess concessions usually cannot be applied${s.cash ? " on a cash purchase" : ""}.`);
+  }
+  if(!s.cash){
+    const downPct = s.price ? (s.down / s.price) * 100 : 0;
+    const pct = concessionLimitPct(s.type, downPct);
+    const cap = Math.round(s.price * pct / 100);
+    if(credit > cap + 0.009){
+      warns.push(`Seller concessions exceed the typical ${pct}% ${String(s.type || "").toUpperCase()} interested-party limit (${money(cap)}).`);
+    }
+  }
+  return warns;
+}
+function sanitizeFilename(s){
+  return String(s || "").replace(/[\/\\:*?"<>|]/g, " ").replace(/\s+/g, " ").trim();
+}
+function filePrice(n){
+  return "$" + Math.round(num(n)).toLocaleString("en-US");
+}
+function currentEstimateMeta(){
+  if(view === "deal"){
+    const d = state.deals.find(x => x.id === activeId);
+    if(d) return { address: d.address, price: d.price, date: d.closeDate || d.updated || today() };
+  }
+  if(view === "pay"){
+    const p = state.pay || {};
+    return { address: "", price: p.price, date: today() };
+  }
+  if(view === "cmp"){
+    const c = state.compares.find(x => x.id === activeCmp);
+    if(c) return { address: c.address, price: c.listPrice, date: c.closeDate || c.updated || today() };
+  }
+  return { address: "", price: 0, date: today() };
+}
+function estimateDownloadName(ext){
+  const meta = currentEstimateMeta();
+  const addr = sanitizeFilename(meta.address) || "Property";
+  const date = sanitizeFilename(meta.date) || today();
+  return `${addr} - ${filePrice(meta.price)} - ${date}.${ext || "pdf"}`;
+}
+function printEstimate(){
+  const prev = document.title;
+  document.title = estimateDownloadName("pdf").replace(/\.pdf$/i, "");
+  const restore = () => {
+    document.title = prev;
+    window.removeEventListener("afterprint", restore);
+  };
+  window.addEventListener("afterprint", restore);
+  window.print();
+}
 function transferFee(price){
   // SDCL 43-4-21: $0.50 per $500 of value or fraction thereof (= $1 per $1,000)
   const p = Math.max(0, num(price));
@@ -480,12 +566,15 @@ function buyerClose(d){
     programFee = Math.round(loan * 0.0175);
     programLabel = "FHA upfront MIP (1.75%, financed)";
   } else if(type === "va" && loan > 0){
-    const vaPct = downPctActual >= 10 ? 1.25 : downPctActual >= 5 ? 1.5 : 2.15;
+    const vaUse = d.vaUse || "first";
+    const vaPct = vaFundingPct(downPctActual, vaUse);
     programFee = Math.round(loan * vaPct / 100);
-    programLabel = `VA funding fee (${vaPct}%, first use, financed)`;
+    const vaUseLabel = vaUse === "exempt" ? "exempt" : vaUse === "subsequent" ? "subsequent use" : "first use";
+    programLabel = vaPct ? `VA funding fee (${vaPct}%, ${vaUseLabel}, financed)` : "VA funding fee (exempt)";
   }
   const loanWithFee = loan + programFee;
-  const prepaidInt = cash ? 0 : Math.round(loanWithFee * rate / 100 / 365 * 15);
+  const prepaidDays = prepaidInterestDays(d.closeDate);
+  const prepaidInt = cash ? 0 : Math.round(loanWithFee * rate / 100 / 365 * prepaidDays);
   const escrowTax = cash ? 0 : Math.round(num(d.annualTax) / 12 * 2);
   const escrowIns = cash ? 0 : Math.round(annualIns / 12 * 2);
   const inspection = 450;
@@ -501,13 +590,15 @@ function buyerClose(d){
   const warrantyCost = d.warrantyOn ? num(d.warranty) : 0;
   const warrantyBuyer = warrantyCost - Math.round(warrantyCost * num(d.warrantySellerPct == null ? 0 : d.warrantySellerPct) / 100);
   const hoa = d.hoaOn ? hoaProration(num(d.hoaMonthly), d.closeDate).buyer : 0;
+  const taxOwn = taxProration(d.annualTax, d.closeDate);
+  const taxCredit = taxOwn.tax;
   const costs = title+closeShare+orig+appraisal+inspection+prepaids+surveyBuyer+floodBuyer+warrantyBuyer+hoa+num(d.other)+extraBuyer;
   const pi = loanWithFee > 0 ? monthlyPI(loanWithFee, rate, term) : 0;
   const taxMo = num(d.annualTax) / 12;
   const insMo = annualIns / 12;
-  const pmi = cash ? 0 : (type === "fha" && !num(d.pmi) ? Math.round(loan * 0.0055 / 12) : num(d.pmi));
+  const pmi = monthlyPmi(d, type, loan, cash);
   const piti = pi + taxMo + insMo + pmi;
-  return { price, loan, loanWithFee, programFee, programLabel, down, title, search, settle, wire, deed, record, closeShare, prepaids, prepaidInt, escrowTax, escrowIns, inspection, costs, bring: down + costs - num(d.earnest) - sellerCredit, rate, term, pi, taxMo, insMo, pmi, piti, type, cash, extraBuyer, sellerCredit, surveyBuyer, floodBuyer, warrantyBuyer };
+  return { price, loan, loanWithFee, programFee, programLabel, down, title, search, settle, wire, deed, record, closeShare, prepaids, prepaidInt, prepaidDays, escrowTax, escrowIns, inspection, costs, bring: down + costs - num(d.earnest) - sellerCredit - taxCredit, rate, term, pi, taxMo, insMo, pmi, piti, type, cash, extraBuyer, sellerCredit, surveyBuyer, floodBuyer, warrantyBuyer, taxCredit, taxDays: taxOwn.days, yearDays: taxOwn.yearDays };
 }
 
 function blankDeal(party){
@@ -521,7 +612,7 @@ function blankDeal(party){
     payoff: 0, concessions: 0, sellerFinancing: 0, sfMode: "dollar", sellerFinancingPct: 0, titleSellerPct: 50, closeSellerPct: 50, other: 0, earnest: 3000,
     surveyType: "mortgage", surveySellerPct: 0, flood: true, floodSellerPct: 0, warranty: 0, warrantySellerPct: 0, assessments: 0, hoa: 0, propane: 0,
     origination: 0, appraisal: 650, prepaidInt: 400, escrowTax: 600, escrowIns: 450, inspection: 450,
-    rate: 6.75, term: 30, annualIns: 1800, pmi: 0, loanType: "conventional",
+    rate: 6.75, term: 30, annualIns: 1800, pmi: 0, loanType: "conventional", vaUse: "first",
     extras: [],
     updated: today()
   };
@@ -551,7 +642,10 @@ function openPay(){
   if(!state.pay) state.pay = { price:300000, downMode:"pct", downPct:20, downAmount:60000, rate:6.75, term:30, annualTax:3600, annualIns:1800, pmi:0, loanType:"conventional" };
   save(state); render();
 }
-function patchPay(f, v){ state.pay[f]=v; save(state); render(); }
+function patchPay(f, v){
+  if(f === "loanType") state.pay.pmi = 0;
+  state.pay[f]=v; save(state); render();
+}
 function toggleSettings(){
   const body = document.getElementById("defaultsBody");
   const bar = document.getElementById("defaultsBar");
@@ -697,7 +791,7 @@ function renderHome(){
       const isSeller = d.party==="seller";
       const fig = isSeller ? sellerNet(d).net : buyerClose(d).bring;
       const label = isSeller ? "Net to seller" : "Bring to close";
-      const extra = isSeller ? "" : ` · PITI ${money(buyerClose(d).piti)}/mo`;
+      const extra = isSeller || (d.loanType||"conventional")==="cash" ? "" : ` · PITI ${money(buyerClose(d).piti)}/mo`;
       return `<article class="card" style="margin-bottom:12px">
         <div class="deal">
           <label class="no-print" style="display:flex;align-items:center;padding-right:8px"><input type="checkbox" ${checked} onchange="toggleSelect('${d.id}',this.checked)"></label>
@@ -758,9 +852,16 @@ function resetDeal(id){
   d.updated = today();
   save(state); render();
 }
+const STRUCTURAL_FIELDS = new Set(["loanType","downMode","sfMode","hoaOn","warrantyOn","propaneOn","surveyOn","surveyType","assessOn","party","vaUse"]);
 function patchDeal(id, field, value){
   const d=state.deals.find(x=>x.id===id); if(!d) return;
-  d[field]=value; d.updated=today(); save(state); renderEditor(false);
+  if(field === "loanType"){
+    d.pmi = 0;
+    if(value === "va" && !d.vaUse) d.vaUse = "first";
+  }
+  d[field]=value; d.updated=today(); save(state);
+  if(view==="deal" && activeId===id && !STRUCTURAL_FIELDS.has(field) && document.getElementById("deal-fields")) refreshDealView();
+  else renderEditor();
 }
 function addExtra(id){
   const d=state.deals.find(x=>x.id===id); if(!d) return;
@@ -797,7 +898,56 @@ function extraRows(d){
   </fieldset>`;
 }
 
-function renderDeal(){
+function captureFocus(){
+  const el = document.activeElement;
+  if(!el || el === document.body || !editorView.contains(el)) return null;
+  const fields = [...editorView.querySelectorAll("input, select, textarea")];
+  const idx = fields.indexOf(el);
+  if(idx < 0) return null;
+  return { idx, value: el.value, start: el.selectionStart, end: el.selectionEnd };
+}
+function restoreFocus(snap){
+  if(!snap) return;
+  const fields = [...editorView.querySelectorAll("input, select, textarea")];
+  const el = fields[snap.idx];
+  if(!el) return;
+  el.focus();
+  try { if(snap.start != null && el.setSelectionRange) el.setSelectionRange(snap.start, snap.end); } catch(e) {}
+}
+function refreshDealOutputs(d, s, statement){
+  const sheet = document.getElementById("statement-sheet");
+  if(sheet) sheet.innerHTML = statement;
+  const downloan = document.getElementById("calc-downloan");
+  if(downloan) downloan.innerHTML = `Down ${money(s.down)} · Loan ${money(s.loan)}${s.programFee ? ` + ${money(s.programFee)} financed` : ""}`;
+  const taxNote = document.getElementById("tax-prorate-note");
+  if(taxNote && d.party!=="seller") taxNote.textContent = `Buyer credit from seller: ${money(s.taxCredit)} (${s.taxDays} of ${s.yearDays} days, Jan 1 through close). Separate from any lender tax escrow.`;
+  const warn = document.getElementById("concession-warn");
+  if(warn && d.party!=="seller") warn.innerHTML = concessionWarnings(d,s).map(w=>`<p class="warn">${w}</p>`).join("");
+  const calcLoan = document.getElementById("calc-loan");
+  if(calcLoan && d.party!=="seller" && !s.cash){
+    calcLoan.innerHTML = `
+      <p class="muted" style="margin:8px 0 4px">Calculated from defaults. Prepaid interest uses remaining days in the closing month, including the close date.</p>
+      <div class="line"><span>Prepaid interest (${s.prepaidDays} days)</span><span>${money(s.prepaidInt)}</span></div>
+      <div class="line"><span>Tax escrow (2 months)</span><span>${money(s.escrowTax)}</span></div>
+      <div class="line"><span>Insurance escrow (2 months)</span><span>${money(s.escrowIns)}</span></div>
+      <div class="line"><span>Inspection</span><span>${money(s.inspection)}</span></div>
+      <div class="line"><span>Lender policy</span><span>${money(s.title)}</span></div>
+      <div class="line"><span>Search fee</span><span>${money(s.search)}</span></div>
+      <div class="line"><span>Settlement fee</span><span>${money(s.settle)}</span></div>
+      <div class="line"><span>Wire / handling</span><span>${money(s.wire)}</span></div>
+      <div class="line"><span>Attorney doc prep</span><span>${money(s.deed)}</span></div>
+      <div class="line"><span>Recording</span><span>${money(s.record)}</span></div>`;
+  }
+  const hoa = document.getElementById("hoa-prorate");
+  if(hoa) hoa.textContent = `Seller ${money(hoaProration(num(d.hoaMonthly), d.closeDate).seller)} · Buyer ${money(hoaProration(num(d.hoaMonthly), d.closeDate).buyer)}`;
+  document.querySelectorAll(".brand-logo").forEach(img => { img.src = LOGO; });
+}
+function refreshDealView(){
+  renderDeal({ outputsOnly: true });
+}
+function renderDeal(opts){
+  const outputsOnly = !!(opts && opts.outputsOnly);
+  const snap = outputsOnly ? null : captureFocus();
   const d=state.deals.find(x=>x.id===activeId); if(!d){ goHome(); return; }
   const s=d.party==="seller"?sellerNet(d):buyerClose(d);
   const fields = d.party==="seller" ? `
@@ -872,11 +1022,17 @@ function renderDeal(){
               ? `<input type="number" value="${d.downAmount==null?60000:d.downAmount}" ${(d.loanType||"conventional")==="cash"?"disabled":""} onchange="patchDeal('${d.id}','downAmount',this.value)">`
               : `<input type="number" step="0.5" value="${d.downPct==null?20:d.downPct}" ${(d.loanType||"conventional")==="cash"?"disabled":""} onchange="patchDeal('${d.id}','downPct',this.value)">`}
           </div>
-          <div class="muted" style="margin-top:4px">Down ${money(s.down)} · Loan ${money(s.loan)}${s.programFee ? ` + ${money(s.programFee)} financed` : ""}</div>
+          <div class="muted" id="calc-downloan" style="margin-top:4px">Down ${money(s.down)} · Loan ${money(s.loan)}${s.programFee ? ` + ${money(s.programFee)} financed` : ""}</div>
         </div>
         ${(d.loanType||"conventional")==="cash" ? "" : `
         <div class="field"><label>Interest rate %</label><input type="number" step="0.125" value="${d.rate==null?6.75:d.rate}" onchange="patchDeal('${d.id}','rate',this.value)"></div>
         <div class="field"><label>Term (years)</label><input type="number" value="${d.term==null?30:d.term}" onchange="patchDeal('${d.id}','term',this.value)"></div>`}
+        ${(d.loanType||"conventional")==="va" ? `
+        <div class="field"><label>VA funding fee</label>
+          <select onchange="patchDeal('${d.id}','vaUse',this.value)">
+            ${[["first","First use"],["subsequent","Subsequent use"],["exempt","Exempt"]].map(([v,l])=>`<option value="${v}" ${(d.vaUse||"first")===v?"selected":""}>${l}</option>`).join("")}
+          </select>
+        </div>` : ""}
         <div class="field"><label>Seller concessions</label>
           <div style="display:flex;gap:8px">
             <select style="width:84px;flex:0 0 84px" onchange="patchDeal('${d.id}','sfMode',this.value)">
@@ -887,25 +1043,32 @@ function renderDeal(){
               ? `<input type="number" step="0.5" value="${d.sellerFinancingPct||0}" onchange="patchDeal('${d.id}','sellerFinancingPct',this.value)">`
               : `<input type="number" value="${d.sellerFinancing||0}" onchange="patchDeal('${d.id}','sellerFinancing',this.value)">`}
           </div>
+          <div id="concession-warn">${concessionWarnings(d,s).map(w=>`<p class="warn">${w}</p>`).join("")}</div>
         </div>
       </div>
+    </fieldset>
+    <fieldset><legend>Taxes & prorations</legend>
+      <div class="two">
+        <div class="field"><label>Annual property taxes</label><input type="number" value="${d.annualTax}" onchange="patchDeal('${d.id}','annualTax',this.value)"></div>
+      </div>
+      <p class="muted" id="tax-prorate-note" style="margin:4px 0 0">Buyer credit from seller: ${money(s.taxCredit)} (${s.taxDays} of ${s.yearDays} days, Jan 1 through close). Separate from any lender tax escrow.</p>
     </fieldset>
     ${(d.loanType||"conventional")==="cash" ? "" : `
     <fieldset><legend>Monthly payment (PITI)</legend>
       <div class="two">
-        <div class="field"><label>Annual property taxes</label><input type="number" value="${d.annualTax}" onchange="patchDeal('${d.id}','annualTax',this.value)"></div>
         <div class="field"><label>Annual homeowners insurance</label><input type="number" value="${d.annualIns==null?1800:d.annualIns}" onchange="patchDeal('${d.id}','annualIns',this.value)"></div>
-        <div class="field"><label>${(d.loanType)==="fha"?"Monthly MIP":"Monthly PMI (0 if none)"}</label><input type="number" step="0.01" value="${d.pmi==null?0:d.pmi}" onchange="patchDeal('${d.id}','pmi',this.value)"></div>
+        ${(d.loanType)==="va" ? "" : `<div class="field"><label>${(d.loanType)==="fha"?"Monthly MIP":"Monthly PMI (0 if none)"}</label><input type="number" step="0.01" value="${d.pmi==null?0:d.pmi}" onchange="patchDeal('${d.id}','pmi',this.value)"></div>`}
       </div>
-      ${s.programFee ? `<p class="muted" style="margin:8px 0 0">${s.programLabel}: ${money(s.programFee)}. Added to the loan, not cash to close.</p>` : ""}
+      ${s.programFee || ((d.loanType)==="va" && (d.vaUse||"first")==="exempt") ? `<p class="muted" style="margin:8px 0 0">${s.programLabel}: ${money(s.programFee)}. Added to the loan, not cash to close.</p>` : ""}
     </fieldset>
     <fieldset><legend>Loan</legend>
       <div class="two">
         <div class="field"><label>Origination / points</label><input type="number" value="${d.origination}" onchange="patchDeal('${d.id}','origination',this.value)"></div>
         <div class="field"><label>Appraisal</label><input type="number" value="${d.appraisal}" onchange="patchDeal('${d.id}','appraisal',this.value)"></div>
       </div>
-      <p class="muted" style="margin:8px 0 4px">Calculated from defaults.</p>
-      <div class="line"><span>Prepaid interest (15 days)</span><span>${money(s.prepaidInt)}</span></div>
+      <div id="calc-loan">
+      <p class="muted" style="margin:8px 0 4px">Calculated from defaults. Prepaid interest uses remaining days in the closing month, including the close date.</p>
+      <div class="line"><span>Prepaid interest (${s.prepaidDays} days)</span><span>${money(s.prepaidInt)}</span></div>
       <div class="line"><span>Tax escrow (2 months)</span><span>${money(s.escrowTax)}</span></div>
       <div class="line"><span>Insurance escrow (2 months)</span><span>${money(s.escrowIns)}</span></div>
       <div class="line"><span>Inspection</span><span>${money(s.inspection)}</span></div>
@@ -915,6 +1078,7 @@ function renderDeal(){
       <div class="line"><span>Wire / handling</span><span>${money(s.wire)}</span></div>
       <div class="line"><span>Attorney doc prep</span><span>${money(s.deed)}</span></div>
       <div class="line"><span>Recording</span><span>${money(s.record)}</span></div>
+      </div>
     </fieldset>`}
 `;
 
@@ -944,7 +1108,7 @@ function renderDeal(){
         <div class="field"><label>HOA</label>
           <label style="display:flex;align-items:center;gap:8px;height:44px"><input type="checkbox" style="width:auto;height:auto" ${d.hoaOn?"checked":""} onchange="patchDeal('${d.id}','hoaOn',this.checked)"> Prorate monthly HOA</label>
         </div>
-        ${d.hoaOn ? `<div class="field"><label>Monthly HOA</label><input type="number" value="${d.hoaMonthly||0}" onchange="patchDeal('${d.id}','hoaMonthly',this.value)"><div class="muted">Seller ${money(hoaProration(num(d.hoaMonthly), d.closeDate).seller)} · Buyer ${money(hoaProration(num(d.hoaMonthly), d.closeDate).buyer)}</div></div>` : ""}
+        ${d.hoaOn ? `<div class="field"><label>Monthly HOA</label><input type="number" value="${d.hoaMonthly||0}" onchange="patchDeal('${d.id}','hoaMonthly',this.value)"><div class="muted" id="hoa-prorate">Seller ${money(hoaProration(num(d.hoaMonthly), d.closeDate).seller)} · Buyer ${money(hoaProration(num(d.hoaMonthly), d.closeDate).buyer)}</div></div>` : ""}
         <div class="field"><label>Fuel / propane</label>
           <label style="display:flex;align-items:center;gap:8px;height:44px"><input type="checkbox" style="width:auto;height:auto" ${d.propaneOn?"checked":""} onchange="patchDeal('${d.id}','propaneOn',this.checked)"> Prorate fuel / propane</label>
         </div>
@@ -962,7 +1126,7 @@ function renderDeal(){
         <div class="field"><label>HOA</label>
           <label style="display:flex;align-items:center;gap:8px;height:44px"><input type="checkbox" style="width:auto;height:auto" ${d.hoaOn?"checked":""} onchange="patchDeal('${d.id}','hoaOn',this.checked)"> Prorate monthly HOA</label>
         </div>
-        ${d.hoaOn ? `<div class="field"><label>Monthly HOA</label><input type="number" value="${d.hoaMonthly||0}" onchange="patchDeal('${d.id}','hoaMonthly',this.value)"><div class="muted">Seller ${money(hoaProration(num(d.hoaMonthly), d.closeDate).seller)} · Buyer ${money(hoaProration(num(d.hoaMonthly), d.closeDate).buyer)}</div></div>` : ""}
+        ${d.hoaOn ? `<div class="field"><label>Monthly HOA</label><input type="number" value="${d.hoaMonthly||0}" onchange="patchDeal('${d.id}','hoaMonthly',this.value)"><div class="muted" id="hoa-prorate">Seller ${money(hoaProration(num(d.hoaMonthly), d.closeDate).seller)} · Buyer ${money(hoaProration(num(d.hoaMonthly), d.closeDate).buyer)}</div></div>` : ""}
         <div class="field"><label>Fuel / propane</label>
           <label style="display:flex;align-items:center;gap:8px;height:44px"><input type="checkbox" style="width:auto;height:auto" ${d.propaneOn?"checked":""} onchange="patchDeal('${d.id}','propaneOn',this.checked)"> Prorate fuel / propane</label>
         </div>
@@ -1055,6 +1219,7 @@ function renderDeal(){
         ${s.cash ? `<div class="line"><span>Cash purchase</span><span>${money(s.price)}</span></div>` : `<div class="line"><span>${s.term}-Year Loan at ${s.rate}%:</span><span>${money(s.loanWithFee)}</span></div>`}
         ${s.programFee ? `<div class="line"><span>${s.programLabel}:</span><span>${money(s.programFee)}</span></div>` : ""}
         <div class="line"><span>Closing Costs:</span><span>${money(s.costs)}</span></div>
+        <div class="line"><span>Tax proration credit (${s.taxDays} of ${s.yearDays} days):</span><span class="credit">(${money(s.taxCredit).replace("$","")})</span></div>
       </div>
       ${s.cash ? "" : donutChart([
         { label: "Principal & interest", value: s.pi, color: "#b71538" },
@@ -1068,15 +1233,17 @@ function renderDeal(){
     <div class="ns-cols">
       <div>
         <div class="kicker">TITLE & CLOSING</div>
-        <div class="line"><span>Title (buyer share + lender):</span><span>${money(s.title)}</span></div>
+        <div class="line"><span>${s.cash ? "Title (buyer share):" : "Title (buyer share + lender):"}</span><span>${money(s.title)}</span></div>
         <div class="line"><span>Closing / Possession (buyer share):</span><span>${money(s.closeShare)}</span></div>
       </div>
       <div>
-        <div class="kicker">LOAN & PREPAIDS</div>
+        <div class="kicker">${s.cash ? "CLOSING & CREDITS" : "LOAN & PREPAIDS"}</div>
         ${s.cash ? "" : `<div class="line"><span>Origination:</span><span>${money(d.origination)}</span></div>`}
         ${s.cash ? "" : `<div class="line"><span>Appraisal:</span><span>${money(d.appraisal)}</span></div>`}
         <div class="line"><span>Inspection:</span><span>${money(s.inspection)}</span></div>
-        <div class="line"><span>Prepaids & Escrow:</span><span>${money(s.prepaids)}</span></div>
+        ${s.prepaidInt ? `<div class="line"><span>Prepaid interest (${s.prepaidDays} days):</span><span>${money(s.prepaidInt)}</span></div>` : ""}
+        ${s.escrowTax ? `<div class="line"><span>Tax escrow (2 months):</span><span>${money(s.escrowTax)}</span></div>` : ""}
+        ${s.escrowIns ? `<div class="line"><span>Insurance escrow (2 months):</span><span>${money(s.escrowIns)}</span></div>` : ""}
         <div class="line"><span>Survey:</span><span>${money(s.surveyBuyer)}</span></div>
         <div class="line"><span>Flood cert:</span><span>$20.00</span></div>
         ${d.warrantyOn ? `<div class="line"><span>Home warranty:</span><span>${money(s.warrantyBuyer)}</span></div>` : ""}
@@ -1084,19 +1251,26 @@ function renderDeal(){
         ${d.propaneOn ? `<div class="line"><span>Fuel / propane:</span><span>${money(num(d.propane))}</span></div>` : ""}
         <div class="line"><span>Other:</span><span>${money(d.other)}</span></div>
         <div class="line"><span>Less Seller Concessions:</span><span>(${money(s.sellerCredit).replace("$","")})</span></div>
+        <div class="line"><span>Tax proration credit (seller):</span><span class="credit">(${money(s.taxCredit).replace("$","")})</span></div>
         ${(d.extras||[]).filter(x=>x.who==="buyer"||x.who==="split").map(x=>`<div class="line"><span>${x.label||"Custom"}${x.who==="split"?" (split)":""}</span><span>${money(num(x.amount)*(x.who==="split"?0.5:1))}</span></div>`).join("")}
         <div class="line"><span>Less Earnest:</span><span>(${money(d.earnest).replace("$","")})</span></div>
       </div>
     </div>
+    ${concessionWarnings(d,s).map(w=>`<p class="warn">${w}</p>`).join("")}
     <div class="ns-total">BRING TO CLOSING<span class="big">${money(s.bring)}</span></div>
-    <div class="muted" style="margin-top:8px">Prepared ${d.updated}</div>
-    <p class="footer note">Monthly payment is PITI — an estimate, not a loan quote. Final figures from the lender and title company. Prepared by ${set.brokerage}.</p>
+    <div class="muted" style="margin-top:8px">Prepared ${d.updated} · taxes prorated Jan 1 through close · close date ${d.closeDate || d.updated}</div>
+    <p class="footer note">${s.cash ? "Cash purchase estimate." : "Monthly payment is PITI — an estimate, not a loan quote."} Tax proration is a buyer credit for the seller's share of South Dakota taxes paid in arrears, separate from any lender escrow. Final figures from the lender and title company. Prepared by ${set.brokerage}.</p>
     <div class="ns-sign"><div>SIGN(X)</div><div>SIGN(Y)</div></div>
     <div class="ns-foot">
       <div><div class="who">${set.agent || set.brokerage}</div><div>${set.brokerage}</div><div>${set.agentPhone || set.phone}</div><div>${set.agentEmail || "www.realestate605.com"}</div></div>
       <div style="text-align:right">${set.address}<br>${set.city}</div>
     </div>`;
   })();
+
+  if(outputsOnly && document.getElementById("deal-fields") && document.getElementById("statement-sheet")){
+    refreshDealOutputs(d, s, statement);
+    return;
+  }
 
   editorView.innerHTML = `
     <div class="no-print" style="grid-column:1/-1;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:end;margin-bottom:4px">
@@ -1109,23 +1283,24 @@ function renderDeal(){
         <span class="chip">${d.party}</span>
         <button class="btn btn-secondary" onclick="resetDeal('${d.id}')">Reset to defaults</button>
         <button class="btn btn-secondary" onclick="patchDeal('${d.id}','party','${d.party==="seller"?"buyer":"seller"}')">Switch to ${d.party==="seller"?"buyer":"seller"}</button>
-        <button class="btn btn-secondary" onclick="window.print()">Print</button>
+        <button class="btn btn-secondary" onclick="printEstimate()">Print</button>
       </div>
     </div>
-    <div class="no-print">${fieldsWithExtras}</div>
+    <div class="no-print" id="deal-fields">${fieldsWithExtras}</div>
     <aside class="sticky">
       <div class="no-print share-bar">
         <button class="btn btn-primary" onclick="toggleShare()">Share / Print</button>
         <div id="shareMenu" class="share-menu hidden">
           <button class="btn btn-secondary" onclick="shareSheet('pdf')">PDF</button>
           <button class="btn btn-secondary" onclick="shareSheet('image')">Image</button>
-          <button class="btn btn-secondary" onclick="window.print()">Print</button>
+          <button class="btn btn-secondary" onclick="printEstimate()">Print</button>
         </div>
       </div>
       <div class="sheet" id="statement-sheet">
         ${statement}
       </div>
     </aside>`;
+  restoreFocus(snap);
 }
 
 function cmpNet(c, o){
@@ -1274,9 +1449,11 @@ function renderPay(){
   let programFee = 0, programLabel = "";
   if(type === "fha" && loan > 0){ programFee = Math.round(loan * 0.0175); programLabel = "FHA upfront MIP (1.75%, financed)"; }
   else if(type === "va" && loan > 0){
-    const vaPct = downPct >= 10 ? 1.25 : downPct >= 5 ? 1.5 : 2.15;
+    const vaUse = p.vaUse || "first";
+    const vaPct = vaFundingPct(downPct, vaUse);
     programFee = Math.round(loan * vaPct / 100);
-    programLabel = `VA funding fee (${vaPct}%, first use, financed)`;
+    const vaUseLabel = vaUse === "exempt" ? "exempt" : vaUse === "subsequent" ? "subsequent use" : "first use";
+    programLabel = vaPct ? `VA funding fee (${vaPct}%, ${vaUseLabel}, financed)` : "VA funding fee (exempt)";
   }
   const loanWithFee = loan + programFee;
   const rate = p.rate == null ? 6.75 : num(p.rate);
@@ -1284,7 +1461,7 @@ function renderPay(){
   const pi = loanWithFee > 0 ? monthlyPI(loanWithFee, rate, term) : 0;
   const taxMo = num(p.annualTax) / 12;
   const insMo = num(p.annualIns == null ? 1800 : p.annualIns) / 12;
-  const pmi = cash ? 0 : (type === "fha" && !num(p.pmi) ? Math.round(loan * 0.0055 / 12) : num(p.pmi));
+  const pmi = monthlyPmi(p, type, loan, cash);
   const piti = pi + taxMo + insMo + pmi;
   const months = Math.round(term * 12);
   const totalPaid = pi * months;
@@ -1318,7 +1495,7 @@ function renderPay(){
         <div class="field"><label>Term (years)</label><input type="number" value="${term}" onchange="patchPay('term',num(this.value))"></div>
         <div class="field"><label>Annual property taxes</label><input type="number" value="${p.annualTax}" onchange="patchPay('annualTax',num(this.value))"></div>
         <div class="field"><label>Annual homeowners insurance</label><input type="number" value="${p.annualIns==null?1800:p.annualIns}" onchange="patchPay('annualIns',num(this.value))"></div>
-        <div class="field"><label>${type==="fha"?"Monthly MIP":"Monthly PMI (0 if none)"}</label><input type="number" step="0.01" value="${p.pmi==null?0:p.pmi}" onchange="patchPay('pmi',num(this.value))"></div>`}
+        ${type==="va"?`<div class="field"><label>VA funding fee</label><select onchange="patchPay('vaUse',this.value)">${[["first","First use"],["subsequent","Subsequent use"],["exempt","Exempt"]].map(([v,l])=>`<option value="${v}" ${(p.vaUse||"first")===v?"selected":""}>${l}</option>`).join("")}</select></div>`:`<div class="field"><label>${type==="fha"?"Monthly MIP":"Monthly PMI (0 if none)"}</label><input type="number" step="0.01" value="${p.pmi==null?0:p.pmi}" onchange="patchPay('pmi',num(this.value))"></div>`}`}
       </div>
       ${programFee?`<p class="muted" style="margin:8px 0 0">${programLabel}: ${money(programFee)}. Added to the loan.</p>`:""}
     </div>
@@ -1328,7 +1505,7 @@ function renderPay(){
         <div id="shareMenu" class="share-menu hidden">
           <button class="btn btn-secondary" onclick="shareSheet('pdf')">PDF</button>
           <button class="btn btn-secondary" onclick="shareSheet('image')">Image</button>
-          <button class="btn btn-secondary" onclick="window.print()">Print</button>
+          <button class="btn btn-secondary" onclick="printEstimate()">Print</button>
         </div>
       </div>
       <div class="sheet" id="statement-sheet">
@@ -1458,7 +1635,7 @@ async function shareSheet(mode){
       const pdf = new jsPDF({ unit: "pt", format: "letter" });
       pdf.addImage(page.toDataURL("image/jpeg", 0.92), "JPEG", 0, 0, 612, 792);
       blob = pdf.output("blob");
-      name = "605-estimate.pdf"; type = "application/pdf";
+      name = estimateDownloadName("pdf"); type = "application/pdf";
     } else {
       blob = await (await fetch(page.toDataURL("image/jpeg", 0.9))).blob();
       name = "605-estimate.jpg"; type = "image/jpeg";
@@ -1482,7 +1659,7 @@ async function shareSheet(mode){
 }
 function resetShareMenu(){
   const menu = document.getElementById("shareMenu");
-  menu.innerHTML = '<button class="btn btn-secondary" onclick="shareSheet(\'pdf\')">PDF</button><button class="btn btn-secondary" onclick="shareSheet(\'image\')">Image</button><button class="btn btn-secondary" onclick="window.print()">Print</button>';
+  menu.innerHTML = '<button class="btn btn-secondary" onclick="shareSheet(\'pdf\')">PDF</button><button class="btn btn-secondary" onclick="shareSheet(\'image\')">Image</button><button class="btn btn-secondary" onclick="printEstimate()">Print</button>';
 }
 document.querySelectorAll(".brand-logo").forEach(img => { img.src = LOGO; });
 </script>
